@@ -10,9 +10,10 @@
 - 订阅 Super-LIO 的真实 odom yaw，默认话题为 `/lio/robo/odom`
 - 输出处理后的 7 个 `float` 到 `/t0x0303_deck`
 - 支持 VIEW 设置当前 yaw 为零点
-- 支持 DPAD_UP / DPAD_DOWN 按住走直线航向保持
-- 支持 DPAD_LEFT / DPAD_RIGHT 一键转到左侧/右侧方向
-- 支持 B 或右摇杆 RX 人工接管，立即回到纯手动
+- 支持左摇杆 LX/LY 平移时自动锁定当前 yaw 做走直辅助
+- 支持 B / X 一键转到 `+90° / -90°`
+- 支持 DPAD_DOWN 取消辅助
+- 支持右摇杆 RX 人工接管，立即回到纯手动
 - 带真实 LIO odom 接入日志，方便确认 MID360 yaw 是否进入辅助层
 
 ## 数据链路
@@ -163,17 +164,42 @@ ros2 topic info /t0x0303_deck -v
 
 ## 按键逻辑
 
-| 操作 | 功能 | 目标 yaw |
+| 操作 | 功能 | 说明 |
 | --- | --- | --- |
-| VIEW | 把当前 yaw 设为零点 | `yaw = 0°` |
-| DPAD_UP 按住 + 左摇杆 | 初始方向走直 | `yaw = 0°` |
-| DPAD_DOWN 按住 + 左摇杆 | 反方向走直 | `yaw = 180°` |
-| DPAD_LEFT 按一下 | 转到左侧方向 | `yaw = 90°` |
-| DPAD_RIGHT 按一下 | 转到右侧方向 | `yaw = -90°` |
-| B | 取消辅助 | 纯手动 |
-| 右摇杆 RX | 人工接管 | 纯手动 |
+| VIEW | 把当前 yaw 设为零点 | `yaw_rel = 0°` |
+| 左摇杆 LX/LY | 自动航向保持平移 | 推动瞬间锁定当前 yaw，LX/LY 原样透传，RX 由 LIO 修正 |
+| B | 一键转向 | 转到绝对 `yaw = +90°` |
+| X | 一键转向 | 转到绝对 `yaw = -90°` |
+| DPAD_DOWN | 取消辅助 | 回到纯手动 |
+| 右摇杆 RX | 人工接管 | RX 超过 deadzone 立即取消辅助 |
+| A/Y | 不使用 | 保留给原有升降机构 |
+| RT | 不使用 | 保留给原有档位/速度切换 |
 
 `-90°` 等价于 `270°`。代码会用 `wrap_pi()` 计算最短角度误差。
+
+自动走直辅助不会固定保持 `yaw=0°`。它会在左摇杆刚开始被推动的那一刻，把当前 `yaw_rel` 记录为 `target_yaw`。例如车已经转到 `+90°` 后再推左摇杆，它会锁定 `+90°` 继续走直，而不是把车拉回 `0°`。
+
+## 关键参数
+
+实车初版默认使用偏保守的辅助输出：
+
+```text
+auto_hold_on_translation = true
+translate_deadzone       = 0.10
+rx_limit                 = 0.03
+wz_max_hold              = 0.08
+wz_max_turn              = 0.12
+manual_rx_cancel_deadzone = 0.10
+```
+
+可以在启动时临时覆盖，例如：
+
+```bash
+ros2 launch lio_deck_assist mid360_assist.launch.py \
+  rx_limit:=0.04 \
+  wz_max_hold:=0.10 \
+  translate_deadzone:=0.08
+```
 
 ## 手动测试
 
@@ -191,25 +217,32 @@ ros2 topic pub -1 /controller std_msgs/msg/Float32MultiArray \
   "{data: [2048.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}"
 ```
 
-模拟按 DPAD_LEFT，转到 `90°`：
+模拟按 B，转到 `+90°`，button id 4，`data[0]` bit 4：
 
 ```bash
 ros2 topic pub -1 /controller std_msgs/msg/Float32MultiArray \
-  "{data: [0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0]}"
+  "{data: [16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}"
 ```
 
-模拟按 DPAD_RIGHT，转到 `-90°`：
+模拟按 X，转到 `-90°`，button id 5，`data[0]` bit 5：
 
 ```bash
 ros2 topic pub -1 /controller std_msgs/msg/Float32MultiArray \
-  "{data: [0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0]}"
+  "{data: [32.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}"
 ```
 
-按住 DPAD_UP，同时给左摇杆 Y，让底盘按 `0°` 航向保持直走：
+推动左摇杆 Y，自动锁定当前 yaw 并保持直走：
 
 ```bash
 ros2 topic pub -r 20 /controller std_msgs/msg/Float32MultiArray \
-  "{data: [0.0, 1.0, 0.0, 0.0, 0.2, 0.0, 0.0]}"
+  "{data: [0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0]}"
+```
+
+模拟按 DPAD_DOWN，取消辅助，button id 17，`data[1]` bit 1：
+
+```bash
+ros2 topic pub -1 /controller std_msgs/msg/Float32MultiArray \
+  "{data: [0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0]}"
 ```
 
 查看辅助层输出：
@@ -228,7 +261,9 @@ yaw_error = wrap_pi(target_yaw - yaw_rel)
 rx_assist = -clamp(kp * yaw_error, -wz_max, wz_max) / gyro_speed_scale
 ```
 
-DPAD_LEFT / DPAD_RIGHT 是转到绝对辅助航向 `90° / -90°`，不是在当前角度基础上再加减 `90°`。
+B / X 是转到绝对辅助航向 `+90° / -90°`，不是在当前角度基础上再加减 `90°`。
+
+自动走直时，`target_yaw` 是进入 `hold_heading` 那一刻的当前 `yaw_rel`。
 
 ## 常见问题
 

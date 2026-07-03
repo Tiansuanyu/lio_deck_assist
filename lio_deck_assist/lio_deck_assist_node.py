@@ -8,11 +8,9 @@ from nav_msgs.msg import Odometry
 
 
 BTN_B = 4
+BTN_X = 5
 BTN_VIEW = 11
-BTN_DPAD_UP = 16
 BTN_DPAD_DOWN = 17
-BTN_DPAD_LEFT = 18
-BTN_DPAD_RIGHT = 19
 
 
 def clamp(x: float, lo: float, hi: float) -> float:
@@ -63,11 +61,13 @@ class LioDeckAssistNode(Node):
         self.declare_parameter("gyro_speed_scale", 7.5)
         self.declare_parameter("kp_hold", 0.8)
         self.declare_parameter("kp_turn", 1.2)
-        self.declare_parameter("wz_max_hold", 0.25)
-        self.declare_parameter("wz_max_turn", 0.35)
-        self.declare_parameter("rx_limit", 0.12)
+        self.declare_parameter("wz_max_hold", 0.08)
+        self.declare_parameter("wz_max_turn", 0.12)
+        self.declare_parameter("rx_limit", 0.03)
         self.declare_parameter("yaw_tolerance_deg", 2.0)
-        self.declare_parameter("manual_rx_cancel_deadzone", 0.12)
+        self.declare_parameter("manual_rx_cancel_deadzone", 0.10)
+        self.declare_parameter("auto_hold_on_translation", True)
+        self.declare_parameter("translate_deadzone", 0.10)
         self.declare_parameter("auto_zero_on_first_odom", True)
         self.declare_parameter("odom_log_interval_sec", 1.0)
 
@@ -83,6 +83,10 @@ class LioDeckAssistNode(Node):
         self.rx_limit = float(self.get_parameter("rx_limit").value)
         self.yaw_tolerance = math.radians(float(self.get_parameter("yaw_tolerance_deg").value))
         self.manual_rx_cancel_deadzone = float(self.get_parameter("manual_rx_cancel_deadzone").value)
+        self.auto_hold_on_translation = bool(
+            self.get_parameter("auto_hold_on_translation").value
+        )
+        self.translate_deadzone = float(self.get_parameter("translate_deadzone").value)
         self.auto_zero_on_first_odom = bool(self.get_parameter("auto_zero_on_first_odom").value)
         self.odom_log_interval_ns = int(
             max(0.1, float(self.get_parameter("odom_log_interval_sec").value)) * 1e9
@@ -170,11 +174,14 @@ class LioDeckAssistNode(Node):
         self.mode = "turn_abs"
         self.get_logger().info(f"enter turn_abs: target={target_deg:.1f} deg")
 
-    def enter_hold_heading(self, target_deg: float):
-        if not self.has_odom:
+    def enter_hold_current_heading(self):
+        if not self.has_odom or not self.has_zero:
             return
-        self.target_yaw = wrap_pi(math.radians(target_deg))
+        self.target_yaw = self.current_yaw_rel()
         self.mode = "hold_heading"
+        self.get_logger().info(
+            f"enter hold_heading: target=current {math.degrees(self.target_yaw):.1f} deg"
+        )
 
     def cancel_assist(self):
         if self.mode != "manual":
@@ -202,11 +209,11 @@ class LioDeckAssistNode(Node):
         ly = float(data[4])
         rx_raw = float(data[5])
         ry = float(data[6])
+        trans_mag = math.hypot(lx, ly)
 
         pressed = {
             b for b in [
-                BTN_B, BTN_VIEW,
-                BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT
+                BTN_B, BTN_X, BTN_VIEW, BTN_DPAD_DOWN,
             ] if button_pressed(data, b)
         }
         rising = pressed - self.prev_buttons
@@ -214,8 +221,11 @@ class LioDeckAssistNode(Node):
 
         if BTN_VIEW in rising:
             self.set_zero()
+            out = data
+            self.pub.publish(Float32MultiArray(data=out))
+            return
 
-        if BTN_B in pressed:
+        if BTN_DPAD_DOWN in pressed:
             self.cancel_assist()
             out = data
             self.pub.publish(Float32MultiArray(data=out))
@@ -228,21 +238,11 @@ class LioDeckAssistNode(Node):
             self.pub.publish(Float32MultiArray(data=out))
             return
 
-        if BTN_DPAD_LEFT in rising:
-            # 绝对航向 90 deg，不是当前位置 +90
+        if BTN_B in rising:
             self.enter_turn_abs(90.0)
 
-        if BTN_DPAD_RIGHT in rising:
-            # 绝对航向 -90 deg，等价于 270 deg
+        if BTN_X in rising:
             self.enter_turn_abs(-90.0)
-
-        # 按住 DPAD_UP / DPAD_DOWN 做直走航向保持
-        if BTN_DPAD_UP in pressed and self.mode != "turn_abs":
-            self.enter_hold_heading(0.0)
-        elif BTN_DPAD_DOWN in pressed and self.mode != "turn_abs":
-            self.enter_hold_heading(180.0)
-        elif self.mode == "hold_heading":
-            self.mode = "manual"
 
         out = data.copy()
 
@@ -251,6 +251,14 @@ class LioDeckAssistNode(Node):
             self.warn_no_odom_passthrough()
             self.pub.publish(Float32MultiArray(data=out))
             return
+
+        if self.mode != "turn_abs" and self.auto_hold_on_translation:
+            if trans_mag > self.translate_deadzone:
+                if self.mode != "hold_heading":
+                    self.enter_hold_current_heading()
+            elif self.mode == "hold_heading":
+                self.mode = "manual"
+                self.get_logger().info("translation released -> manual")
 
         if self.mode == "manual":
             self.pub.publish(Float32MultiArray(data=out))
@@ -261,15 +269,14 @@ class LioDeckAssistNode(Node):
 
             out[3] = 0.0
             out[4] = 0.0
-            out[5] = rx_assist
             out[6] = ry
 
             if abs(err) < self.yaw_tolerance:
-                out[3] = 0.0
-                out[4] = 0.0
                 out[5] = 0.0
                 self.mode = "manual"
                 self.get_logger().info("turn_abs reached target -> manual")
+            else:
+                out[5] = rx_assist
 
             self.pub.publish(Float32MultiArray(data=out))
             return
