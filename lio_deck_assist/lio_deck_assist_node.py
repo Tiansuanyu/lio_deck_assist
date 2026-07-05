@@ -1,5 +1,5 @@
 import math
-from typing import List
+from typing import List, Optional, Set, Tuple
 
 import rclpy
 from rclpy.node import Node
@@ -7,10 +7,44 @@ from std_msgs.msg import Float32MultiArray
 from nav_msgs.msg import Odometry
 
 
+BTN_A = 3
 BTN_B = 4
 BTN_X = 5
-BTN_VIEW = 11
+BTN_Y = 6
+BTN_DPAD_UP = 16
 BTN_DPAD_DOWN = 17
+BTN_DPAD_LEFT = 18
+BTN_DPAD_RIGHT = 19
+BTN_LIO_ZERO = 30
+BTN_LIO_ASSIST = 31
+
+MONITORED_BUTTONS = (
+    BTN_A,
+    BTN_B,
+    BTN_X,
+    BTN_Y,
+    BTN_DPAD_UP,
+    BTN_DPAD_DOWN,
+    BTN_DPAD_LEFT,
+    BTN_DPAD_RIGHT,
+    BTN_LIO_ZERO,
+    BTN_LIO_ASSIST,
+)
+
+# These are the final /controller axis values after ARES_deck's ROS bridge.
+DPAD_DIRECTIONS = (
+    (BTN_DPAD_UP, "up", 0.0, 1.0),
+    (BTN_DPAD_DOWN, "down", 0.0, -1.0),
+    (BTN_DPAD_LEFT, "left", -1.0, 0.0),
+    (BTN_DPAD_RIGHT, "right", 1.0, 0.0),
+)
+
+TURN_TARGETS = (
+    (BTN_X, "X", -90.0),
+    (BTN_Y, "Y", 0.0),
+    (BTN_A, "A", 180.0),
+    (BTN_B, "B", 90.0),
+)
 
 
 def clamp(x: float, lo: float, hi: float) -> float:
@@ -66,8 +100,6 @@ class LioDeckAssistNode(Node):
         self.declare_parameter("rx_limit", 0.03)
         self.declare_parameter("yaw_tolerance_deg", 2.0)
         self.declare_parameter("manual_rx_cancel_deadzone", 0.10)
-        self.declare_parameter("auto_hold_on_translation", True)
-        self.declare_parameter("translate_deadzone", 0.10)
         self.declare_parameter("auto_zero_on_first_odom", True)
         self.declare_parameter("odom_log_interval_sec", 1.0)
 
@@ -83,10 +115,6 @@ class LioDeckAssistNode(Node):
         self.rx_limit = float(self.get_parameter("rx_limit").value)
         self.yaw_tolerance = math.radians(float(self.get_parameter("yaw_tolerance_deg").value))
         self.manual_rx_cancel_deadzone = float(self.get_parameter("manual_rx_cancel_deadzone").value)
-        self.auto_hold_on_translation = bool(
-            self.get_parameter("auto_hold_on_translation").value
-        )
-        self.translate_deadzone = float(self.get_parameter("translate_deadzone").value)
         self.auto_zero_on_first_odom = bool(self.get_parameter("auto_zero_on_first_odom").value)
         self.odom_log_interval_ns = int(
             max(0.1, float(self.get_parameter("odom_log_interval_sec").value)) * 1e9
@@ -102,7 +130,9 @@ class LioDeckAssistNode(Node):
 
         self.mode = "manual"
         self.target_yaw = 0.0
-        self.prev_buttons = set()
+        self.translate_lock_direction = ""
+        self.assist_suppressed_by_rx = False
+        self.prev_buttons: Set[int] = set()
 
         self.pub = self.create_publisher(Float32MultiArray, self.output_topic, 20)
         self.sub_ctrl = self.create_subscription(
@@ -164,7 +194,8 @@ class LioDeckAssistNode(Node):
         self.yaw_zero_raw = self.yaw_raw
         self.has_zero = True
         self.mode = "manual"
-        self.get_logger().info("VIEW pressed: current yaw_rel set to 0 deg")
+        self.translate_lock_direction = ""
+        self.get_logger().info("LIO_ZERO pressed: current yaw_rel set to 0 deg")
 
     def enter_turn_abs(self, target_deg: float):
         if not self.has_odom:
@@ -172,21 +203,26 @@ class LioDeckAssistNode(Node):
             return
         self.target_yaw = wrap_pi(math.radians(target_deg))
         self.mode = "turn_abs"
+        self.translate_lock_direction = ""
         self.get_logger().info(f"enter turn_abs: target={target_deg:.1f} deg")
 
-    def enter_hold_current_heading(self):
+    def enter_translate_lock(self, direction_name: str):
         if not self.has_odom or not self.has_zero:
             return
         self.target_yaw = self.current_yaw_rel()
-        self.mode = "hold_heading"
+        self.mode = "translate_lock"
+        self.translate_lock_direction = direction_name
         self.get_logger().info(
-            f"enter hold_heading: target=current {math.degrees(self.target_yaw):.1f} deg"
+            f"enter translate_lock {direction_name}: "
+            f"target=current {math.degrees(self.target_yaw):.1f} deg"
         )
 
-    def cancel_assist(self):
+    def cancel_assist(self, reason: str = ""):
         if self.mode != "manual":
-            self.get_logger().info("cancel assist -> manual")
+            suffix = f": {reason}" if reason else ""
+            self.get_logger().info(f"cancel assist -> manual{suffix}")
         self.mode = "manual"
+        self.translate_lock_direction = ""
 
     def compute_rx_assist(self, kp: float, wz_max: float):
         yaw_rel = self.current_yaw_rel()
@@ -197,6 +233,15 @@ class LioDeckAssistNode(Node):
         rx = clamp(rx, -self.rx_limit, self.rx_limit)
         return rx, err
 
+    def current_dpad_direction(
+        self,
+        pressed: Set[int],
+    ) -> Optional[Tuple[str, float, float]]:
+        for button_id, name, lx, ly in DPAD_DIRECTIONS:
+            if button_id in pressed:
+                return name, lx, ly
+        return None
+
     def on_controller(self, msg: Float32MultiArray):
         data = list(msg.data)
 
@@ -205,64 +250,57 @@ class LioDeckAssistNode(Node):
             return
 
         data = data[:7]
-        lx = float(data[3])
-        ly = float(data[4])
         rx_raw = float(data[5])
         ry = float(data[6])
-        trans_mag = math.hypot(lx, ly)
 
         pressed = {
-            b for b in [
-                BTN_B, BTN_X, BTN_VIEW, BTN_DPAD_DOWN,
-            ] if button_pressed(data, b)
+            button_id for button_id in MONITORED_BUTTONS
+            if button_pressed(data, button_id)
         }
         rising = pressed - self.prev_buttons
         self.prev_buttons = pressed
 
-        if BTN_VIEW in rising:
+        if BTN_LIO_ZERO in rising:
             self.set_zero()
             out = data
             self.pub.publish(Float32MultiArray(data=out))
             return
 
-        if BTN_DPAD_DOWN in pressed:
-            self.cancel_assist()
-            out = data
-            self.pub.publish(Float32MultiArray(data=out))
+        assist_active = BTN_LIO_ASSIST in pressed
+        if not assist_active:
+            self.assist_suppressed_by_rx = False
+            self.cancel_assist("LIO_ASSIST off")
+            self.pub.publish(Float32MultiArray(data=data))
             return
 
-        # 右摇杆人工旋转优先级最高
         if abs(rx_raw) > self.manual_rx_cancel_deadzone:
-            self.cancel_assist()
-            out = data
-            self.pub.publish(Float32MultiArray(data=out))
+            if not self.assist_suppressed_by_rx:
+                self.get_logger().info(
+                    "right stick moved: suppress assist until LIO_ASSIST toggles off"
+                )
+            self.assist_suppressed_by_rx = True
+            self.cancel_assist("manual RX override")
+            self.pub.publish(Float32MultiArray(data=data))
             return
 
-        if BTN_B in rising:
-            self.enter_turn_abs(90.0)
-
-        if BTN_X in rising:
-            self.enter_turn_abs(-90.0)
+        if self.assist_suppressed_by_rx:
+            self.pub.publish(Float32MultiArray(data=data))
+            return
 
         out = data.copy()
 
         if not self.has_odom or not self.has_zero:
-            # 没有 yaw 时保持纯手动透传
             self.warn_no_odom_passthrough()
             self.pub.publish(Float32MultiArray(data=out))
             return
 
-        if self.mode != "turn_abs" and self.auto_hold_on_translation:
-            if trans_mag > self.translate_deadzone:
-                if self.mode != "hold_heading":
-                    self.enter_hold_current_heading()
-            elif self.mode == "hold_heading":
-                self.mode = "manual"
-                self.get_logger().info("translation released -> manual")
-
-        if self.mode == "manual":
-            self.pub.publish(Float32MultiArray(data=out))
-            return
+        for button_id, button_name, target_deg in TURN_TARGETS:
+            if button_id in rising:
+                self.get_logger().info(
+                    f"{button_name} pressed in assist: turn to {target_deg:.1f} deg"
+                )
+                self.enter_turn_abs(target_deg)
+                break
 
         if self.mode == "turn_abs":
             rx_assist, err = self.compute_rx_assist(self.kp_turn, self.wz_max_turn)
@@ -281,16 +319,32 @@ class LioDeckAssistNode(Node):
             self.pub.publish(Float32MultiArray(data=out))
             return
 
-        if self.mode == "hold_heading":
+        dpad_direction = self.current_dpad_direction(pressed)
+        if dpad_direction is None:
+            if self.mode == "translate_lock":
+                self.cancel_assist("D-pad released")
+            self.pub.publish(Float32MultiArray(data=out))
+            return
+
+        direction_name, lx_cmd, ly_cmd = dpad_direction
+        if (
+            self.mode != "translate_lock"
+            or self.translate_lock_direction != direction_name
+        ):
+            self.enter_translate_lock(direction_name)
+
+        if self.mode == "translate_lock":
             rx_assist, _ = self.compute_rx_assist(self.kp_hold, self.wz_max_hold)
 
-            out[3] = lx
-            out[4] = ly
+            out[3] = lx_cmd
+            out[4] = ly_cmd
             out[5] = rx_assist
             out[6] = ry
 
             self.pub.publish(Float32MultiArray(data=out))
             return
+
+        self.pub.publish(Float32MultiArray(data=out))
 
 
 def main():

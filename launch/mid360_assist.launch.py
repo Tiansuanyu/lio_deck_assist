@@ -9,8 +9,6 @@ def generate_launch_description():
     input_topic = LaunchConfiguration("input_topic")
     output_topic = LaunchConfiguration("output_topic")
     odom_topic = LaunchConfiguration("odom_topic")
-    auto_hold_on_translation = LaunchConfiguration("auto_hold_on_translation")
-    translate_deadzone = LaunchConfiguration("translate_deadzone")
     rx_limit = LaunchConfiguration("rx_limit")
     wz_max_hold = LaunchConfiguration("wz_max_hold")
     wz_max_turn = LaunchConfiguration("wz_max_turn")
@@ -31,16 +29,6 @@ def generate_launch_description():
             "odom_topic",
             default_value="/lio/robo/odom",
             description="Super-LIO odometry topic used as the real MID360 yaw source.",
-        ),
-        DeclareLaunchArgument(
-            "auto_hold_on_translation",
-            default_value="true",
-            description="Enable heading hold automatically when LX/LY translation is pushed.",
-        ),
-        DeclareLaunchArgument(
-            "translate_deadzone",
-            default_value="0.10",
-            description="LX/LY magnitude below this value is treated as centered.",
         ),
         DeclareLaunchArgument(
             "rx_limit",
@@ -71,11 +59,6 @@ def generate_launch_description():
                 "input_topic": input_topic,
                 "output_topic": output_topic,
                 "odom_topic": odom_topic,
-                "auto_hold_on_translation": ParameterValue(
-                    auto_hold_on_translation,
-                    value_type=bool,
-                ),
-                "translate_deadzone": ParameterValue(translate_deadzone, value_type=float),
                 "rx_limit": ParameterValue(rx_limit, value_type=float),
                 "wz_max_hold": ParameterValue(wz_max_hold, value_type=float),
                 "wz_max_turn": ParameterValue(wz_max_turn, value_type=float),
